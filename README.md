@@ -172,6 +172,8 @@ kata:
   addon_image: ""         # e.g. quay.io/<your_namespace>/ibm-ccco-podvm-container-image:1.2.2.2
   kernel_path: ""         # e.g. /image/ccco-bm-2.0.11.img
   verify_addon_kernel_service: true
+  verify_node_cleanup: true
+  node_check_image: ""   # optional, blank = registry.redhat.io/ubi9/ubi:latest
 
 # Section 8 - Cluster auth
 cluster:
@@ -193,6 +195,8 @@ cluster:
 | 7 KataConfig | `addon_image` | Full reference of the image you pushed in [step 1](#1-push-the-ibm-ccco-image-to-a-registry) |
 | | `kernel_path` | Path to the IBM SE kernel image inside the container image |
 | | `verify_addon_kernel_service` | `true` checks `kata-addon-kernel.service` on each worker. Set `false` if the registry is not reachable from worker nodes |
+| | `node_check_image` | Optional. Image for the node leftover check pod; defaults to `registry.redhat.io/ubi9/ubi:latest`. Set it for disconnected/mirrored registries |
+| | `verify_node_cleanup` | Optional, default `true`. After Kata cleanup, checks every node for leftover `/etc/kata-containers/kata-se` files and only warns — it never fails the playbook. Set `false` to skip it. See [Clean up the environment](#clean-up-the-environment) |
 | 8 Cluster auth | `auth_dir_path` | Folder on the bastion containing the `kubeconfig` file, **without** the filename. `/kubeconfig` is appended automatically |
 | *(not in `all.yaml`)* | `workload_image` | **Not user-configurable.** Fixed at the role default `ghcr.io/ibm-hyper-protect/paynow-website:s390x-v1.0.3` (`roles/ccco_contract_generator/defaults/main.yaml`). It is the only image the generated REGO policy allows, and it is also hardcoded in the PayNow pod manifest template |
 
@@ -259,10 +263,20 @@ ansible-playbook playbooks/ccco_cleanup.yaml
 |---|---|
 | `ccco_cleanup.yaml` | Everything below, in order. Workloads go first because Kata depends on them, and SE goes last because it needs the node rollout to finish |
 | *(workload step of `ccco_cleanup.yaml`)* | Dynamically discovers and deletes all pods running with `runtimeClassName: kata-cc` across the cluster, service `paynow-ssl`, secrets `spoiler` and `sealed-paynow`, then deletes the whole `/root/ccco-artifacts` directory on the bastion. There is no standalone playbook for this step |
-| `ccco_clean_kata.yaml` | Deletes the `cluster-kataconfig` `KataConfig`, waits (up to 60 min) for it to be gone and for the MachineConfigPools to settle, and verifies the `kata-cc` RuntimeClass is removed |
+| `ccco_clean_kata.yaml` | Deletes the `cluster-kataconfig` `KataConfig`, waits (up to 60 min) for it to be gone and for the MachineConfigPools to settle, and verifies the `kata-cc` RuntimeClass is removed. Then runs an optional node check (see below) |
 | `ccco_clean_osc.yaml` | Deletes the OSC Subscription, CSV, OperatorGroup and the `openshift-sandboxed-containers-operator` namespace |
 | `ccco_clean_nfd.yaml` | Deletes the `ibm-se-rule` `NodeFeatureRule`, the `NodeFeatureDiscovery` CR (clearing its finalizer), the NFD Subscription, CSV, OperatorGroup and the `openshift-nfd` namespace, then strips all `feature.node.kubernetes.io/*` and `ibm.feature.node.kubernetes.io/*` labels from every node |
 | `ccco_clean_se.yaml` | Deletes the `99-master-enable-secure-execution` and `99-worker-enable-secure-execution` MachineConfigs (each only if present) and waits for the MachineConfigPool rollout |
+
+**Node-level Kata leftovers.** Removing the `KataConfig` only triggers the OSC operator uninstall and a node rollback by the MachineConfig Daemon. That rollback deletes a file under `/etc` only if its content still matches what the platform deployed, so a **manually edited** `/etc/kata-containers/kata-se/configuration.toml` (or any file you added there) is preserved on purpose. After the Kata step, `ccco_remove_kata` therefore runs a short read-only check on every node. It first checks whether the Kata shim is gone (`containerd-shim-kata-v2 --version`), then prints a `WARNING` if the shim is still installed or if `/etc/kata-containers/kata-se/configuration.toml`, other files in `/etc/kata-containers/kata-se/`, are still there. The addon kernel cache `/var/cache/kata-containers/vmlinuz.ibm-se` is created at runtime by `kata-addon-kernel.service`, is not managed by the MachineConfig Daemon, and is reported only as an informational `NOTE`. The check:
+
+- reports a **clean uninstall** only when the check pod finished on that node, the shim is removed **and** nothing is left under `kata-se`; if the shim is gone but files remain, it lists those files as a warning; a node whose pod fails, times out (`activeDeadlineSeconds: 150`) or has no log is reported as **could not be checked**, never as clean, and the other nodes are still reported;
+- is **optional and non-fatal** — leftovers, a failed debug pod or an unreachable image only produce a warning; the playbook continues and the cleanup result is unchanged;
+- never deletes anything — remove leftover files manually if you no longer need them (`ls -A /etc/kata-containers/kata-se` on the node);
+- uses a short-lived privileged debug pod per node (image `registry.redhat.io/ubi9/ubi:latest` by default, override with `kata.node_check_image`; namespace `default`) that is removed afterwards;
+- runs on every node, including control-plane nodes on compact/SNO clusters, and also runs on re-runs when the `KataConfig` is already gone;
+- can be turned off with `kata.verify_node_cleanup: false` in `all.yaml`.
+
 
 
 ## Reference
