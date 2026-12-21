@@ -267,7 +267,7 @@
 #   Disable with kata.verify_node_cleanup: false in all.yaml.
 # -----------------------------------------------------------------------
 - name: Check nodes for leftover Kata files (optional, non-fatal)
-  when: kata.verify_node_cleanup | default(true) | bool
+  when: (kata | default({})).verify_node_cleanup | default(true) | bool
   block:
 
     - name: Set node list for leftover check
@@ -289,13 +289,14 @@
           spec:
             nodeName: "{{ item }}"
             restartPolicy: Never
+            activeDeadlineSeconds: 150
             hostPID: true
             hostNetwork: true
             tolerations:
               - operator: Exists
             containers:
               - name: check
-                image: "registry.redhat.io/ubi9/ubi:latest"
+                image: "{{ (kata | default({})).node_check_image | default('registry.redhat.io/ubi9/ubi:latest', true) }}"
                 command:
                   - nsenter
                   - "--target=1"
@@ -304,27 +305,33 @@
                   - bash
                   - "-c"
                   - |
-                    # Read-only: report anything left behind, always exit 0.
+                    # Read-only: report what is left behind, always exit 0.
+                    # NODE_CHECK_DONE is printed last; without it the node counts as "not checked".
                     # 1) Is the Kata shim still installed? (version check)
                     if command -v containerd-shim-kata-v2 >/dev/null 2>&1; then
                       echo "NODE_SHIM: present $(containerd-shim-kata-v2 --version 2>&1 | head -1)"
                     else
                       echo "NODE_SHIM: absent"
                     fi
-                    # 2) Which Kata files are still on disk?
-                    for p in /etc/kata-containers/kata-se/configuration.toml \
-                             /var/cache/kata-containers/vmlinuz.ibm-se; do
-                      [ -e "$p" ] && echo "NODE_LEFTOVER: $p"
-                    done
+                    # 2) Files left under kata-se (kept by MCD when user-modified)
+                    [ -e /etc/kata-containers/kata-se/configuration.toml ] && \
+                      echo "NODE_LEFTOVER: /etc/kata-containers/kata-se/configuration.toml"
                     d=/etc/kata-containers/kata-se
                     if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
                       echo "NODE_LEFTOVER: $d/ ($(ls -A "$d" | tr '\n' ' '))"
                     fi
+                    # 3) Addon kernel cache - created at runtime by kata-addon-kernel.service,
+                    #    not an MCD-managed file; informational only.
+                    [ -e /var/cache/kata-containers/vmlinuz.ibm-se ] && \
+                      echo "NODE_CACHE: /var/cache/kata-containers/vmlinuz.ibm-se"
+                    echo "NODE_CHECK_DONE"
                     exit 0
                 securityContext:
                   privileged: true
       loop: "{{ kata_node_check_nodes }}"
 
+    # A node whose Pod never finishes (e.g. ImagePullBackOff) must not abort the
+    # other nodes: failures here are tolerated and shown as "not checked" below.
     - name: Wait for each node check Pod to finish
       kubernetes.core.k8s_info:
         kubeconfig: "{{ cluster.auth_dir_path }}/kubeconfig"
@@ -340,6 +347,7 @@
       retries: 18
       delay: 10
       loop: "{{ kata_node_check_nodes }}"
+      ignore_errors: true
 
     - name: Read node check Pod logs
       kubernetes.core.k8s_log:
@@ -348,41 +356,79 @@
         namespace: default
       register: kata_node_check_logs
       loop: "{{ kata_node_check_nodes }}"
+      ignore_errors: true
+
+    - name: Reset per-node check summary
+      ansible.builtin.set_fact:
+        kata_node_check_summary: []
+
+    - name: Build per-node check summary
+      ansible.builtin.set_fact:
+        kata_node_check_summary: >-
+          {{ kata_node_check_summary + [{
+            'node': item.item,
+            'checked': 'NODE_CHECK_DONE' in (item.log_lines | default([])),
+            'shim': item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list,
+            'leftovers': item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list,
+            'cache': item.log_lines | default([]) | select('match', '^NODE_CACHE') | list
+          }] }}
+      loop: "{{ kata_node_check_logs.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Warn about nodes that could not be checked
+      ansible.builtin.debug:
+        msg:
+          - "WARNING: node {{ item.node }} could not be checked (check Pod did not finish or its log is unavailable) - cleanup state unknown."
+          - "Verify manually: rpm -q kata-containers; ls -A /etc/kata-containers/kata-se"
+      loop: "{{ kata_node_check_summary }}"
+      loop_control:
+        label: "{{ item.node }}"
+      when: not item.checked
 
     - name: Warn that the Kata shim is still installed on nodes
       ansible.builtin.debug:
         msg:
-          - "WARNING: Kata shim still installed on node {{ item.item }} - uninstall incomplete:"
-          - "{{ item.log_lines | select('match', '^NODE_SHIM: present') | list }}"
+          - "WARNING: Kata shim still installed on node {{ item.node }} - uninstall incomplete:"
+          - "{{ item.shim | join(', ') }}"
           - "The kata-containers rpm layer may not have been rolled back yet; check 'rpm-ostree status' on the node."
-      loop: "{{ kata_node_check_logs.results }}"
+      loop: "{{ kata_node_check_summary }}"
       loop_control:
-        label: "{{ item.item }}"
-      when: "item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length > 0"
+        label: "{{ item.node }}"
+      when: item.checked and item.shim | length > 0
 
     - name: Warn about leftover Kata files on nodes
       ansible.builtin.debug:
         msg:
-          - >-
-            WARNING: Kata files remain on node {{ item.item }} after cleanup
-            ({{ 'shim is removed' if (item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length == 0) else 'shim is still installed' }}):
-          - "{{ item.log_lines | select('match', '^NODE_LEFTOVER') | list }}"
+          - "WARNING: Kata files remain on node {{ item.node }} after cleanup ({{ 'shim is still installed' if item.shim | length > 0 else 'shim is removed' }}):"
+          - "{{ item.leftovers | join(', ') }}"
           - "User-modified files under /etc/kata-containers are preserved by OpenShift node-update (MCD) semantics."
           - "Remove them manually if no longer needed."
-      loop: "{{ kata_node_check_logs.results }}"
+      loop: "{{ kata_node_check_summary }}"
       loop_control:
-        label: "{{ item.item }}"
-      when: item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length > 0
+        label: "{{ item.node }}"
+      when: item.checked and item.leftovers | length > 0
+
+    - name: Note addon kernel cache left on nodes
+      ansible.builtin.debug:
+        msg:
+          - "NOTE: node {{ item.node }}: {{ item.cache | join(', ') }}"
+          - "Addon kernel cache created by kata-addon-kernel.service; not removed by KataConfig deletion (informational)."
+      loop: "{{ kata_node_check_summary }}"
+      loop_control:
+        label: "{{ item.node }}"
+      when: item.checked and item.cache | length > 0
 
     - name: Report nodes with a clean Kata uninstall
       ansible.builtin.debug:
-        msg: "Node {{ item.item }}: Kata shim removed and no files left under kata-se - clean uninstall OK"
-      loop: "{{ kata_node_check_logs.results }}"
+        msg: "Node {{ item.node }}: Kata shim removed and no files left under kata-se - clean uninstall OK"
+      loop: "{{ kata_node_check_summary }}"
       loop_control:
-        label: "{{ item.item }}"
+        label: "{{ item.node }}"
       when:
-        - "item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length == 0"
-        - item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length == 0
+        - item.checked
+        - item.shim | length == 0
+        - item.leftovers | length == 0
 
   rescue:
     - name: Node leftover check could not complete (non-fatal)
