@@ -305,6 +305,13 @@
                   - "-c"
                   - |
                     # Read-only: report anything left behind, always exit 0.
+                    # 1) Is the Kata shim still installed? (version check)
+                    if command -v containerd-shim-kata-v2 >/dev/null 2>&1; then
+                      echo "NODE_SHIM: present $(containerd-shim-kata-v2 --version 2>&1 | head -1)"
+                    else
+                      echo "NODE_SHIM: absent"
+                    fi
+                    # 2) Which Kata files are still on disk?
                     for p in /etc/kata-containers/kata-se/configuration.toml \
                              /var/cache/kata-containers/vmlinuz.ibm-se; do
                       [ -e "$p" ] && echo "NODE_LEFTOVER: $p"
@@ -342,10 +349,23 @@
       register: kata_node_check_logs
       loop: "{{ kata_node_check_nodes }}"
 
+    - name: Warn that the Kata shim is still installed on nodes
+      ansible.builtin.debug:
+        msg:
+          - "WARNING: Kata shim still installed on node {{ item.item }} - uninstall incomplete:"
+          - "{{ item.log_lines | select('match', '^NODE_SHIM: present') | list }}"
+          - "The kata-containers rpm layer may not have been rolled back yet; check 'rpm-ostree status' on the node."
+      loop: "{{ kata_node_check_logs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: "item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length > 0"
+
     - name: Warn about leftover Kata files on nodes
       ansible.builtin.debug:
         msg:
-          - "WARNING: Kata files remain on node {{ item.item }} after cleanup:"
+          - >-
+            WARNING: Kata files remain on node {{ item.item }} after cleanup
+            ({{ 'shim is removed' if (item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length == 0) else 'shim is still installed' }}):
           - "{{ item.log_lines | select('match', '^NODE_LEFTOVER') | list }}"
           - "User-modified files under /etc/kata-containers are preserved by OpenShift node-update (MCD) semantics."
           - "Remove them manually if no longer needed."
@@ -354,13 +374,15 @@
         label: "{{ item.item }}"
       when: item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length > 0
 
-    - name: Report nodes clean of Kata leftovers
+    - name: Report nodes with a clean Kata uninstall
       ansible.builtin.debug:
-        msg: "Node {{ item.item }}: no Kata leftovers found — OK"
+        msg: "Node {{ item.item }}: Kata shim removed and no files left under kata-se - clean uninstall OK"
       loop: "{{ kata_node_check_logs.results }}"
       loop_control:
         label: "{{ item.item }}"
-      when: item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length == 0
+      when:
+        - "item.log_lines | default([]) | select('match', '^NODE_SHIM: present') | list | length == 0"
+        - item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length == 0
 
   rescue:
     - name: Node leftover check could not complete (non-fatal)
