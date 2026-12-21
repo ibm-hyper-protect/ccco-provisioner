@@ -15,6 +15,8 @@
 #   5. Pause 90s → wait worker MCP same conditions (30×60s)
 #      — only when worker_node_count > 0 (HA cluster)
 #   6. Verify kata-cc RuntimeClass is removed: count == 0 + assert
+#   7. Optional, non-fatal: warn about leftover /etc/kata-containers files on nodes
+#      (kata.verify_node_cleanup, default true). Never fails the play.
 
 - name: Ensure kubernetes Python library is installed on bastion
   ansible.builtin.pip:
@@ -254,3 +256,128 @@
       ansible.builtin.debug:
         msg: "KataConfig cluster-kataconfig not found — nothing to remove"
       when: not (kataconfig_present | bool)
+
+# -----------------------------------------------------------------------
+# Step 7 (optional, never fails the play): detect node-level Kata leftovers.
+#   Deleting the KataConfig CR only triggers an operator/MCD rollback, which
+#   preserves user-modified files under /etc. Those files are invisible to the
+#   cluster-level checks above, so look for them on every node via a short-lived
+#   read-only privileged debug pod and WARN if any remain.
+#   Runs even when the KataConfig CR was already absent (idempotent re-runs).
+#   Disable with kata.verify_node_cleanup: false in all.yaml.
+# -----------------------------------------------------------------------
+- name: Check nodes for leftover Kata files (optional, non-fatal)
+  when: kata.verify_node_cleanup | default(true) | bool
+  block:
+
+    - name: Set node list for leftover check
+      ansible.builtin.set_fact:
+        kata_node_check_nodes: "{{ all_nodes_kata_remove.resources | default([]) | map(attribute='metadata.name') | list }}"
+
+    - name: Launch read-only debug Pod on each node
+      kubernetes.core.k8s:
+        kubeconfig: "{{ cluster.auth_dir_path }}/kubeconfig"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: "kata-node-check-{{ item | replace('.', '-') }}"
+            namespace: default
+            labels:
+              app: kata-node-check
+          spec:
+            nodeName: "{{ item }}"
+            restartPolicy: Never
+            hostPID: true
+            hostNetwork: true
+            tolerations:
+              - operator: Exists
+            containers:
+              - name: check
+                image: "registry.redhat.io/ubi9/ubi:latest"
+                command:
+                  - nsenter
+                  - "--target=1"
+                  - "--mount"
+                  - "--"
+                  - bash
+                  - "-c"
+                  - |
+                    # Read-only: report anything left behind, always exit 0.
+                    for p in /etc/kata-containers/kata-se/configuration.toml \
+                             /var/cache/kata-containers/vmlinuz.ibm-se; do
+                      [ -e "$p" ] && echo "NODE_LEFTOVER: $p"
+                    done
+                    d=/etc/kata-containers/kata-se
+                    if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
+                      echo "NODE_LEFTOVER: $d/ ($(ls -A "$d" | tr '\n' ' '))"
+                    fi
+                    exit 0
+                securityContext:
+                  privileged: true
+      loop: "{{ kata_node_check_nodes }}"
+
+    - name: Wait for each node check Pod to finish
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ cluster.auth_dir_path }}/kubeconfig"
+        api_version: v1
+        kind: Pod
+        name: "kata-node-check-{{ item | replace('.', '-') }}"
+        namespace: default
+      register: kata_node_check_pods
+      until: >-
+        (kata_node_check_pods is succeeded) and
+        (kata_node_check_pods.resources | length > 0) and
+        (kata_node_check_pods.resources[0].status.phase in ['Succeeded', 'Failed'])
+      retries: 18
+      delay: 10
+      loop: "{{ kata_node_check_nodes }}"
+
+    - name: Read node check Pod logs
+      kubernetes.core.k8s_log:
+        kubeconfig: "{{ cluster.auth_dir_path }}/kubeconfig"
+        name: "kata-node-check-{{ item | replace('.', '-') }}"
+        namespace: default
+      register: kata_node_check_logs
+      loop: "{{ kata_node_check_nodes }}"
+
+    - name: Warn about leftover Kata files on nodes
+      ansible.builtin.debug:
+        msg:
+          - "WARNING: Kata files remain on node {{ item.item }} after cleanup:"
+          - "{{ item.log_lines | select('match', '^NODE_LEFTOVER') | list }}"
+          - "User-modified files under /etc/kata-containers are preserved by OpenShift node-update (MCD) semantics."
+          - "Remove them manually if no longer needed."
+      loop: "{{ kata_node_check_logs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length > 0
+
+    - name: Report nodes clean of Kata leftovers
+      ansible.builtin.debug:
+        msg: "Node {{ item.item }}: no Kata leftovers found — OK"
+      loop: "{{ kata_node_check_logs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.log_lines | default([]) | select('match', '^NODE_LEFTOVER') | list | length == 0
+
+  rescue:
+    - name: Node leftover check could not complete (non-fatal)
+      ansible.builtin.debug:
+        msg:
+          - "WARNING: node-level Kata leftover check did not complete; cleanup result is unaffected."
+          - "Failed task: {{ ansible_failed_task.name | default('unknown') }}"
+          - "Verify manually: ls -A /etc/kata-containers/kata-se on each node."
+
+  always:
+    - name: Remove node check debug Pods
+      kubernetes.core.k8s:
+        kubeconfig: "{{ cluster.auth_dir_path }}/kubeconfig"
+        state: absent
+        api_version: v1
+        kind: Pod
+        name: "kata-node-check-{{ item | replace('.', '-') }}"
+        namespace: default
+      loop: "{{ kata_node_check_nodes | default([]) }}"
+      ignore_errors: true

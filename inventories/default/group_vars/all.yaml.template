@@ -40,6 +40,7 @@ kata:
   addon_image: ""   # Required. e.g. quay.io/<your_namespace>/ibm-ccco-podvm-container-image:1.2.2.2 (push the image manually while Section 9 is disabled)
   kernel_path: ""   # e.g. /image/ccco-bm-2.0.11.img
   verify_addon_kernel_service: true   # false = skip kata-addon-kernel.service check (registry unreachable from workers)
+  verify_node_cleanup: true           # false = skip the optional, non-fatal check for leftover /etc/kata-containers files on nodes after cleanup
 
 # Section 8 - Cluster Auth
 cluster:
